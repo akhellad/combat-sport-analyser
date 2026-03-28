@@ -1,282 +1,274 @@
 # Combat Sport Analyzer
 
-A professional video analysis tool for combat sports, leveraging pose detection with YOLO and real-time tracking. This project automatically detects fighters in a video, tracks their movements, and generates a comprehensive activity analysis.
+Real-time combat sports video analysis pipeline using pose estimation and multi-object tracking. The system identifies, tracks and analyzes two fighters from broadcast footage — extracting movement patterns, fight phases and performance metrics without any training or manual annotation.
 
-## Features
+![Demo 1](assets/exemple1.gif)
+![Demo 2](assets/exemple2.gif)
 
-- **Automatic Fighter Detection**: Identifies and localizes up to two fighters in the video.
-- **Pose Estimation**: Extracts 17 keypoints for each fighter.
-- **Intelligent Tracking**: Tracks each fighter throughout the video, handling role switches.
-- **Activity Analysis**: Measures movement velocity (full body, upper body, and lower body).
-- **Camera Cut Detection**: Automatically resets tracking after a video cut.
-- **Butterworth Filtering**: Smooths keypoint data to eliminate detection noise.
-- **Real-Time Visualization**: Overlays skeletons, movement trails, and statistics on the video.
-- **Dashboard Generation**: Provides a comprehensive summary of the analysis.
+---
+
+## Motivation
+
+Automated sports analysis is a growing field, but most existing tools target team sports (soccer, basketball) where players are well-separated and camera setups are controlled. Combat sports present unique challenges: frequent occlusions between fighters, rapid limb movements, variable camera angles, and broadcast-quality footage with frequent cuts.
+
+This project explores how far a rule-based pipeline can go — assembling state-of-the-art pretrained models (no custom training) into a system that produces meaningful fight analytics from a single broadcast video. A core design principle is **generalizability**: every component is designed to work across different combat sports (boxing, MMA, kickboxing), different broadcast sources, camera angles and fighter appearances — without any video-specific calibration, manual annotation or retraining.
+
+## What it does
+
+Given a video of a boxing, MMA or kickboxing fight, the pipeline:
+
+1. **Detects and tracks** both fighters across camera cuts
+2. **Estimates pose** with 17 COCO keypoints per fighter
+3. **Assigns persistent identity** (Fighter A / Fighter B) using color profiling
+4. **Filters the referee** automatically based on clothing darkness
+5. **Analyzes activity** with signal processing (Butterworth filter + dynamic baseline)
+6. **Classifies fight phases** in real-time (Exchange, Pressing, Active, Observing)
+7. **Generates a post-fight dashboard** with comparative statistics
+
+---
+
+## Pipeline Architecture
+
+```
+Input Video
+    │
+    ▼
+┌─────────────────────────────────────┐
+│  YOLO26s-pose                       │
+│  Detection + 17 keypoints + BoTSORT │
+└─────────────┬───────────────────────┘
+              │
+              ▼
+┌─────────────────────────────────────┐
+│  Referee Filtering                  │
+│  HSV dark-clothing detection (V<60) │
+└─────────────┬───────────────────────┘
+              │
+              ▼
+┌─────────────────────────────────────┐
+│  Fighter Assignment                 │
+│  HSV histogram color profiling      │
+│  Bhattacharyya distance matching    │
+│  Camera cut detection + cooldown    │
+└─────────────┬───────────────────────┘
+              │
+              ▼
+┌─────────────────────────────────────┐
+│  Activity Analysis                  │
+│  Butterworth low-pass filter (4Hz)  │
+│  Relative motion (body-subtracted)  │
+│  Dynamic baseline (percentile 55)   │
+└─────────────┬───────────────────────┘
+              │
+              ▼
+┌──────────────────┬──────────────────┐
+│  Real-time       │  Post-fight      │
+│  Overlay         │  Dashboard       │
+│  - Skeletons     │  - Activity plot │
+│  - Phase label   │  - Phase timeline│
+│  - Activity bars │  - Momentum chart│
+│  - Trails        │  - Radar profile │
+│  - Timeline      │  - Statistics    │
+└──────────────────┴──────────────────┘
+```
+
+---
+
+## Technical Decisions
+
+### Detection & Pose: YOLO26-pose
+
+YOLO26 (Ultralytics, January 2026) provides detection and pose estimation in a single forward pass. The NMS-free architecture offers 43% faster CPU inference compared to YOLOv11. We use the `s` (small) variant for real-time performance.
+
+### Tracking: BoTSORT
+
+BoTSORT combines motion prediction with appearance-based re-identification. It is integrated directly into Ultralytics, providing persistent track IDs across frames. However, broadcast footage with frequent camera cuts breaks the tracker — our pipeline handles this with explicit cut detection.
+
+### Fighter Identity Assignment
+
+The core challenge: maintaining consistent Fighter A / Fighter B labels across an entire video despite camera cuts, occlusions and the tracker losing IDs.
+
+**Color profiling approach:**
+- Extract torso (shoulders → hips) and shorts (hips → knees) crop for each fighter
+- Compute HSV histogram (18 H bins + 8 S bins + 8 V bins = 34 values, normalized)
+- Compare profiles using Bhattacharyya distance (`cv2.compareHist`)
+- Freeze reference profiles after a 30-frame warmup period
+
+This replaced an earlier KMeans-based approach that suffered from unstable cluster ordering between frames. The histogram method achieved a 6.57 inter/intra distance ratio compared to 1.31 with KMeans.
+
+**Camera cut handling:**
+- HSV frame histogram correlation between consecutive frames
+- When correlation drops below 0.85: trigger 15-frame cooldown
+- During cooldown: assignment uses color-only matching (position ignored)
+- Trails and keypoint history are reset
+
+### Referee Filtering
+
+Referees in combat sports wear dark clothing. A simple HSV check filters them out: if more than 60% of the bounding box pixels have V < 60 in HSV space, the detection is discarded. The top 2 remaining detections by area are kept as the fighters.
+
+### Activity Analysis
+
+Raw keypoint velocities are noisy — model jitter, compression artifacts and micro-movements all create false activity signals. The pipeline applies three layers of filtering:
+
+1. **Butterworth low-pass filter** (4Hz cutoff, order 2) on raw keypoint positions over a 15-frame buffer. This removes high-frequency jitter while preserving actual limb movements.
+
+2. **Body-relative motion** — the displacement of the hip center (body translation) is subtracted from each keypoint's movement. Walking or advancing doesn't count as activity; only limb movements relative to the torso are measured.
+
+3. **Dynamic baseline subtraction** — the 55th percentile of activity over the last 10 seconds serves as a baseline. Activity below this level is treated as zero. This adapts to each video's rhythm — a nervous fight with constant footwork has a higher baseline than a slow-paced bout.
+
+### Fight Phase Classification
+
+Based on the filtered activity levels:
+
+| Phase | Condition |
+|-------|-----------|
+| **EXCHANGE** | Both fighters above high threshold |
+| **A PRESSING** | Fighter A high, Fighter B low |
+| **B PRESSING** | Fighter B high, Fighter A low |
+| **ACTIVE** | At least one fighter above low threshold |
+| **OBSERVING** | Both fighters below low threshold |
+
+### Strike Detection — An Open Problem
+
+Multiple approaches were explored for detecting individual strikes:
+
+- **Velocity thresholding** on wrist/ankle keypoints — too many false positives from guard movements
+- **Velocity + direction toward opponent** — body displacement still caused false triggers
+- **Extension-based** (limb distance from anchor) — fragile across camera angles
+- **Proximity-based** (limb enters opponent bbox) — unreliable with perspective changes
+- **Peak detection** on extension signal — multiple detections per single strike
+- **Bbox width expansion** — too sensitive to leg movements and feints
+
+The literature confirms that monocular 2D strike detection from broadcast footage remains an open research problem. Published approaches that achieve high accuracy rely on multi-camera setups, wearable sensors, or supervised classifiers trained on labeled datasets. This project deliberately focuses on what can be achieved with rule-based analysis.
+
+---
+
+### Design Principle: Generalizability
+
+Every technical choice in this pipeline prioritizes working on **any combat video** rather than being tuned for a specific fight or broadcast. This means:
+
+- **No homography or camera calibration** — metrics are computed in relative terms (normalized by bounding box size, body-relative motion) rather than absolute ring coordinates, making them independent of camera position and angle
+- **No hardcoded color values** — fighter identity is learned dynamically during a 30-frame warmup, adapting to any outfit combination
+- **No sport-specific rules** — the same pipeline processes boxing, MMA and kickboxing without configuration changes
+- **Dynamic baselines** — activity thresholds adapt to each video's rhythm rather than using fixed values that would only work for one style of fighting
+- **Camera cut resilience** — the system detects and recovers from broadcast editing rather than assuming a fixed viewpoint
+
+## Dashboard
+
+![Dashboard](assets/dashboard.png)
+
+The post-fight dashboard includes:
+
+- **Activity Timeline** — smoothed activity curves for both fighters with exchange zones highlighted in red
+- **Fight Phases Over Time** — horizontal timeline showing phase transitions
+- **Phase Distribution** — pie chart of time spent in each phase
+- **Upper vs Lower Body** — comparison of arm vs leg activity per fighter
+- **Fight Momentum** — cumulative activity differential showing who is dominating over time
+- **Fighter Profile** — radar chart comparing distance, activity, upper/lower body and burst capacity
+- **Fight Summary** — numerical statistics
+
+---
+
+## Tracking Validation
+
+Tested on 3 different combat videos:
+
+| Video | Both Tracked | One Tracked | Swaps | Verdict |
+|-------|-------------|-------------|-------|---------|
+| Boxing HD | 95.4% | 0.0% | 5 | Good |
+| Kickboxing | 88.9% | 2.6% | 12 | OK |
+| MMA | 98.0% | 0.0% | 1 | Good |
+
+---
+
+## Usage
+
+### Requirements
+
+```
+ultralytics
+opencv-python
+numpy
+scipy
+scikit-learn
+matplotlib
+```
+
+### Quick Start
+
+```bash
+# Real-time display
+python scripts/demo.py --input videos/fight.mp4 --live
+
+# Save annotated video + dashboard
+python scripts/demo.py --input videos/fight.mp4
+
+# Live + save
+python scripts/demo.py --input videos/fight.mp4 --live --save
+
+# Skeleton mode (black background)
+python scripts/demo.py --input videos/fight.mp4 --skeleton --live
+
+# Toggle skeleton in live mode: press 's' | Quit: press 'q'
+```
+
+### Output
+
+- `output.mp4` — annotated video with overlays (H.264, CRF 18)
+- `dashboard.png` — post-fight analysis dashboard
+
+---
 
 ## Project Structure
 
 ```
 combat-sport-analyser/
-├── models/                      # Pre-trained YOLO models
-│   ├── yolo26s-pose.pt         # YOLO Small (recommended for speed)
-│   └── yolo26m-pose.pt         # YOLO Medium (more accurate)
-├── pipeline/                    # Video processing logic
-│   ├── analyzer.py             # Activity and statistics computation
-│   ├── fighter_assigner.py     # Fighter assignment and tracking
-│   └── __init__.py
-├── visualization/              # Visualization generation
-│   ├── overlay.py              # Draws overlays on frames
-│   ├── dashboard.py            # Generates the final dashboard
-│   └── __pycache__/
-├── scripts/                     # Executable scripts
-│   ├── demo.py                 # Main processing script
-│   └── tests/                  # Test suite
-├── notebooks/                   # Exploration notebooks
-│   └── 01_exploration.ipynb
-├── videos/                      # Input video folder
-├── utils/                       # Utilities (to be implemented)
-├── assets/                      # GIFs and dashboard images
-├── requirements.txt             # Python dependencies
-└── README.md                    # This file
+├── pipeline/
+│   ├── fighter_assigner.py    # Detection filtering, color profiling, identity assignment
+│   └── analyzer.py            # Activity analysis, Butterworth filter, phase detection
+├── visualization/
+│   ├── overlay.py             # Real-time video overlay (skeletons, bars, timeline)
+│   └── dashboard.py           # Post-fight matplotlib dashboard
+├── scripts/
+│   ├── demo.py                # Main entry point
+│   └── tests/                 # Validation and debugging scripts
+├── models/                    # YOLO26-pose weights
+├── videos/                    # Test videos
+├── assets/                    # Demo GIFs and dashboard screenshot
+└── notebooks/                 # Exploration notebooks
 ```
-
-## Installation
-
-### Prerequisites
-- Python 3.8+
-- FFmpeg (for video encoding)
-
-### Steps
-
-1. **Clone the repository**
-```bash
-git clone <repo-url>
-cd combat-sport-analyser
-```
-
-2. **Create a virtual environment**
-```bash
-python -m venv venv
-source venv/bin/activate  # On Windows: venv\Scripts\activate
-```
-
-3. **Install dependencies**
-```bash
-pip install -r requirements.txt
-```
-
-4. **Download YOLO models** (if necessary)
-```bash
-# Place the models in the models/ directory
-# yolo26s-pose.pt (recommended)
-# yolo26m-pose.pt (more accurate)
-```
-
-## Usage
-
-### Main Script
-
-```bash
-python scripts/demo.py --input <video_path> --output <output_path> [OPTIONS]
-```
-
-### Arguments
-
-| Argument      | Type   | Default               | Description                          |
-|---------------|--------|-----------------------|--------------------------------------|
-| `--input`     | str    | `videos/combat.mp4`   | Path to the input video              |
-| `--output`    | str    | `output.mp4`         | Path to the output video             |
-| `--dashboard` | str    | `dashboard.png`      | Path to the dashboard file           |
-| `--live`      | flag   | False                | Display results in real-time         |
-| `--save`      | flag   | False                | Save the output video                |
-| `--skeleton`  | flag   | False                | Start in skeleton mode (black background) |
-
-### Examples
-
-```bash
-# Process a video and save the result
-python scripts/demo.py --input combat.mp4 --output result.mp4 --save
-
-# Real-time visualization
-python scripts/demo.py --input combat.mp4 --live
-
-# Skeleton mode
-python scripts/demo.py --input combat.mp4 --output skeleton.mp4 --save --skeleton
-```
-
-## Examples of Results
-
-### Videos
-
-- **Example 1**:
-![Example 1](assets/exemple1.gif "loop")
-
-- **Example 2**:
-![Example 2](assets/exemple2.gif "loop")
-
-### Dashboard
-
-The generated dashboard provides a visual summary of the analysis:
-
-![Dashboard](assets/dashboard.png)
-
-## Key Components
-
-### `pipeline/analyzer.py` - FightAnalyzer
-
-Responsible for calculating statistics and activity analysis.
-
-**Features:**
-- Tracks fighter positions
-- Computes overall and segmented activity (upper/lower body)
-- Applies Butterworth filtering for smoothing
-- Manages movement trails (last 45 frames)
-
-**Initialization:**
-```python
-analyzer = FightAnalyzer(fps=30)
-```
-
-### `pipeline/fighter_assigner.py` - FighterAssigner
-
-Handles the assignment of detected fighters to persistent slots.
-
-**Features:**
-- Position and color-based assignment
-- Automatic camera cut detection
-- Role-switch handling between fighters
-- Color profiles for better persistence
-
-### `visualization/overlay.py` - Visualization
-
-Draws information on the video:
-- Fighter skeletons
-- Keypoints
-- Movement trails
-- Statistics bars at the top and bottom of the screen
-
-### `visualization/dashboard.py` - Dashboard
-
-Generates a summary image with global statistics of the analysis.
-
-## Output Data
-
-Each processed frame contains:
-
-```python
-{
-    "fighter_a": {
-        "bbox": [x1, y1, x2, y2],           # Bounding box
-        "keypoints": [[x, y], ...],         # 17 keypoints (COCO)
-        "keypoints_conf": [conf, ...],      # Confidence for each keypoint
-    },
-    "fighter_b": { ... }
-}
-```
-
-**Keypoint Format (17 points - COCO):**
-```
-0: Nose          9: Right Wrist     
-1: Left Eye      10: Right Hip
-2: Right Eye     11: Left Ankle
-3: Left Ear      12: Right Ankle
-4: Right Ear     13: Neck
-5: Left Shoulder 14: Left Arm
-6: Right Shoulder 15: Right Arm
-7: Left Elbow    16: Left Leg
-8: Right Elbow   17: Right Leg
-```
-
-## Testing
-
-```bash
-cd scripts/tests
-python -m pytest test_*.py -v
-```
-
-Available test files:
-- `test_tracking.py`: Validates tracking
-- `test_velocity.py`: Validates velocity computation
-- `test_kp_points.py`: Validates keypoints
-- `test_colors.py`: Tests color profiles
-- `test_crops.py`: Tests image cropping
-- `test_distances.py`: Tests distance computation
-- `test_cuts.py`: Tests camera cut detection
-
-## Customization
-
-### Fighter Colors
-
-Modify in `visualization/overlay.py`:
-```python
-COLORS = {
-    "fighter_a": (0, 120, 255),    # Blue
-    "fighter_b": (255, 50, 50),    # Red
-}
-```
-
-### Smoothing Parameters
-
-Modify in `pipeline/analyzer.py`:
-```python
-self._filter_cutoff = 4.0  # Hz - cutoff frequency
-self._kp_buffer_size = 15   # Keypoint buffer size
-```
-
-### Tracking Parameters
-
-Modify in `pipeline/fighter_assigner.py`:
-```python
-position_weight = 0.4   # Position weight
-color_weight = 0.6      # Color weight
-```
-
-## Dependencies
-
-- **ultralytics**: YOLO for detection and tracking
-- **opencv-python**: Image and video processing
-- **numpy**: Numerical operations
-- **scipy**: Filtering and signal processing
-- **scikit-learn**: K-Means for color clustering
-- **tqdm**: Progress bars
-
-## Performance
-
-- **Model**: YOLO S-Pose (recommended) or M-Pose
-- **Speed**: ~10-15 FPS on GPU (RTX 3060)
-- **Resolution**: 1280x720 (adjustable)
-- **Tracker**: BotsortP for multi-object tracking
-
-## Troubleshooting
-
-### The output video is empty
-- Ensure FFmpeg is installed
-- Check write permissions
-
-### Fighters are not detected
-- Verify video quality (minimum resolution: 640x480)
-- Adjust confidence threshold in `demo.py`: `conf=0.5`
-
-### Tracking switches between fighters
-- Increase `position_weight` in `FighterAssigner`
-- Decrease `color_weight`
-
-## Metrics
-
-- **Normalized Position**: Coordinates of the hip center (0-1)
-- **Overall Activity**: Magnitude of all keypoint movements
-- **Upper Body Activity**: Movements of shoulders, arms, head
-- **Lower Body Activity**: Movements of hips, legs, ankles
-- **Trail**: Position history (last 45 frames)
-
-## Author
-
-Djalil Khelladi
-
-## Support
-
-For questions or issues, open an issue on the repository.
 
 ---
 
-**Last updated**: March 2026
+## Limitations
+
+- **2D pose estimation** — depth information is lost, making distance-based metrics unreliable when fighters overlap or are at different depths from the camera
+- **Camera-dependent metrics** — position heatmaps and distance measurements are in image space, not ring space
+- **Strike detection** — individual punch/kick counting is not implemented due to fundamental limitations of monocular 2D analysis (see Technical Decisions)
+- **Referee filtering** — relies on dark clothing assumption; may filter dark-clothed fighters or miss light-clothed referees
+- **Color profiling** — fighters with identical outfits would not be distinguishable
+
+## Future Work
+
+- Gradio application for Hugging Face Spaces deployment
+- 3D pose lifting (MotionBERT / MotionAGFormer) for depth-aware analysis
+- Temporal action recognition (ST-GCN++) for strike classification
+- Multi-round analysis with automatic round detection
+- Fighter identification from face/body recognition
+
+---
+
+## References
+
+- **YOLO26** — Ultralytics (2026). NMS-free real-time detection and pose estimation.
+- **BoTSORT** — Aharon et al. (2022). Bot-SORT: Robust Associations Multi-Pedestrian Tracking.
+- **Butterworth filter** — Butterworth, S. (1930). On the Theory of Filter Amplifiers.
+- **Bhattacharyya distance** — Bhattacharyya, A. (1943). On a Measure of Divergence Between Two Statistical Populations.
+- **Boxing Punch Detection** — Stefański et al. (2024). Boxing Punch Detection with Single Static Camera. *Entropy*, 26(8).
+- **Fighting Detection** — Xin et al. (2026). Fighting Detection Based on Individual Keypoints' Motion Trajectories and Motion Direction Entropies. *ICIG 2025*.
+
+---
+
+## Author
+
+Developed as a computer vision portfolio project — demonstrating engineering skills in assembling state-of-the-art models into a functional analysis pipeline, with emphasis on signal processing, robust tracking and clean software architecture.
